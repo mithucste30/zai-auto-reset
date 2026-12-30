@@ -194,6 +194,121 @@ await scenario('e2e: bad token -> clean fatal auth message, exit 1', async () =>
   }
 });
 
+// ---------------------------------------------------------------- telegram alerts
+
+const TG_TOKEN = '12345678:local-test-bot-token';
+
+/** Mock Telegram; `failFirst` answers the first N sends with HTTP 500. */
+function startTelegram({ failFirst = 0 } = {}) {
+  const sent = [];
+  let calls = 0;
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      calls += 1;
+      const bad = calls <= failFirst;
+      if (!bad) sent.push({ url: req.url, body: JSON.parse(body) });
+      res.writeHead(bad ? 500 : 200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: !bad }));
+    });
+  });
+  return new Promise((r) => server.listen(0, '127.0.0.1', () => r({ server, sent, calls: () => calls })));
+}
+
+/** Run the monitor (not --once) until `until()` is true or 10 s passed; then stop it. */
+async function runMonitor(env, until) {
+  const child = spawn(process.execPath, [INDEX, '--dry-run'], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let all = '';
+  let exited = null;
+  child.stdout.on('data', (c) => { all += c; });
+  child.stderr.on('data', (c) => { all += c; });
+  child.on('close', (code) => { exited = code; });
+  const end = Date.now() + 10000;
+  while (!until() && exited === null && Date.now() < end) await new Promise((r) => setTimeout(r, 25));
+  await new Promise((r) => setTimeout(r, 300)); // room for a wrong extra message
+  const alive = exited === null;
+  child.kill('SIGKILL');
+  return { alive, all };
+}
+
+const tgEnv = (tg) => ({
+  TELEGRAM_BOT_TOKEN: TG_TOKEN,
+  TELEGRAM_CHAT_ID: '42',
+  TELEGRAM_API_BASE: `http://127.0.0.1:${tg.server.address().port}`,
+  RETRY_BASE_MS: '50',
+  RETRY_MAX_MS: '50',
+});
+
+await scenario('telegram: refused token -> ONE message at once, monitor keeps running, no secret in it', async () => {
+  const api = await startMock({ pct: 50 });
+  const tg = await startTelegram();
+  try {
+    let polls = 0;
+    api.server.on('request', () => { polls += 1; });
+    const { alive, all } = await runMonitor({ ...tgEnv(tg), ZAI_TOKEN: 'wrong-token', ZAI_API_BASE: `http://127.0.0.1:${api.server.address().port}/api` }, () => polls >= 4);
+    assert.ok(alive, `must not exit\n${all}`);
+    assert.equal(tg.sent.length, 1, all);
+    assert.equal(tg.sent[0].url, `/bot${TG_TOKEN}/sendMessage`);
+    assert.equal(tg.sent[0].body.chat_id, '42');
+    assert.match(tg.sent[0].body.text, /Z\.ai refused the key/);
+    for (const secret of [TG_TOKEN, 'wrong-token']) {
+      assert.ok(!tg.sent[0].body.text.includes(secret));
+      assert.ok(!all.includes(secret), 'secret in the log');
+    }
+  } finally { api.server.close(); tg.server.close(); }
+});
+
+await scenario('telegram: unreachable API -> message only after ALERT_AFTER_SEC', async () => {
+  const tg = await startTelegram();
+  try {
+    const env = { ...tgEnv(tg), ZAI_TOKEN: GOOD_TOKEN, ZAI_API_BASE: 'http://127.0.0.1:1/api' };
+    const t0 = Date.now();
+    await runMonitor({ ...env, ALERT_AFTER_SEC: '600' }, () => Date.now() - t0 > 1000);
+    assert.equal(tg.sent.length, 0, 'a short outage stays quiet');
+    await runMonitor({ ...env, ALERT_AFTER_SEC: '1' }, () => tg.sent.length > 0);
+    assert.equal(tg.sent.length, 1);
+    assert.match(tg.sent[0].body.text, /cannot reach Z\.ai/);
+  } finally { tg.server.close(); }
+});
+
+await scenario('telegram: works again -> one recovery message', async () => {
+  const api = await startMock({ pct: 50 });
+  const port = api.server.address().port;
+  await new Promise((r) => api.server.close(r));
+  const tg = await startTelegram();
+  let back = null;
+  try {
+    const { all } = await runMonitor({ ...tgEnv(tg), ALERT_AFTER_SEC: '0', ZAI_TOKEN: GOOD_TOKEN, ZAI_API_BASE: `http://127.0.0.1:${port}/api` }, () => {
+      if (tg.sent.length === 1 && !back) back = api.server.listen(port, '127.0.0.1');
+      return tg.sent.length >= 2;
+    });
+    assert.equal(tg.sent.length, 2, all);
+    assert.match(tg.sent[1].body.text, /works again/);
+  } finally { api.server.close(); tg.server.close(); }
+});
+
+await scenario('telegram: a failed send is tried again', async () => {
+  const api = await startMock({ pct: 50 });
+  const tg = await startTelegram({ failFirst: 2 });
+  try {
+    const { alive, all } = await runMonitor({ ...tgEnv(tg), ZAI_TOKEN: 'wrong-token', ZAI_API_BASE: `http://127.0.0.1:${api.server.address().port}/api` }, () => tg.sent.length > 0);
+    assert.ok(alive, all);
+    assert.equal(tg.sent.length, 1, all);
+    assert.equal(tg.calls(), 3);
+    assert.ok(!all.includes(TG_TOKEN), 'bot token in the log');
+  } finally { api.server.close(); tg.server.close(); }
+});
+
+await scenario('telegram: --test-alert sends one message and exits', async () => {
+  const tg = await startTelegram();
+  try {
+    const { code, err } = await runOnce({ ...tgEnv(tg), ZAI_TOKEN: GOOD_TOKEN, ZAI_API_BASE: 'http://127.0.0.1:1/api' }, ['--test-alert']);
+    assert.equal(code, 0, err);
+    assert.equal(tg.sent.length, 1);
+  } finally { tg.server.close(); }
+});
+
 // ---------------------------------------------------------------- summary
 
 const failed = results.filter(([, e]) => e).length;

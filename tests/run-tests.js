@@ -14,6 +14,8 @@ import {
   nextPollDelayMs,
   formatDuration,
   formatAtOffset,
+  nextAlert,
+  parseConfig,
 } from '../index.js';
 
 // Fixed "now" so every case is deterministic: 2026-11-20T12:00:00Z
@@ -271,6 +273,37 @@ test('nextPollDelayMs: never exceeds the user-configured interval (10s stays 10s
 test('nextPollDelayMs: grant beyond the tighten window -> normal interval', () => {
   const usable = usableGrants(normalizeGrants({ fiveHourResets: [grant(304, D(6 * 60 * 1000))] }, NOW, 480));
   assert.equal(nextPollDelayMs({ usable, nowMs: NOW, config: {} }), DEFAULTS.pollIntervalSec * 1000);
+});
+
+// ---------------------------------------------------------------- alerts
+
+const MIN = 60 * 1000;
+const HOUR = 60 * MIN;
+
+test('nextAlert: refused key -> at once, then a reminder after 12 h, not before', () => {
+  const st = { kind: 'auth', sinceMs: NOW, alertedAtMs: null };
+  assert.match(nextAlert(st, NOW, DEFAULTS), /refused the key/);
+  st.alertedAtMs = NOW;
+  assert.equal(nextAlert(st, NOW + 12 * HOUR - 1, DEFAULTS), null);
+  assert.match(nextAlert(st, NOW + 12 * HOUR, DEFAULTS), /12h/);
+});
+
+test('nextAlert: unreachable -> quiet for 10 minutes, then a message', () => {
+  const st = { kind: 'network', sinceMs: NOW, alertedAtMs: null };
+  assert.equal(nextAlert(st, NOW + 10 * MIN - 1, DEFAULTS), null);
+  assert.match(nextAlert(st, NOW + 10 * MIN, DEFAULTS), /cannot reach Z\.ai/);
+});
+
+test('nextAlert: unreachable, message sent, then the key is refused -> says so at once', () => {
+  const st = { kind: 'auth', sinceMs: NOW, alertedAtMs: NOW + 10 * MIN, alertedKind: 'network' };
+  assert.match(nextAlert(st, NOW + 11 * MIN, DEFAULTS), /refused the key/);
+});
+
+test('parseConfig: only one of the two Telegram settings is an error', () => {
+  assert.throws(() => parseConfig([], { ZAI_TOKEN: 'x', TELEGRAM_CHAT_ID: '42' }), /TELEGRAM_BOT_TOKEN/);
+  assert.throws(() => parseConfig([], { ZAI_TOKEN: 'x', TELEGRAM_BOT_TOKEN: 'y' }), /TELEGRAM_CHAT_ID/);
+  assert.throws(() => parseConfig([], { ZAI_TOKEN: 'x', TELEGRAM_CHAT_ID: '42', TELEGRAM_BOT_TOKEN_FILE: '/nonexistent' }), /TELEGRAM_BOT_TOKEN_FILE/);
+  assert.equal(parseConfig([], { ZAI_TOKEN: 'x' }).telegram, undefined);
 });
 
 // ---------------------------------------------------------------- runner
