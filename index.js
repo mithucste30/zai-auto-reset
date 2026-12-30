@@ -19,10 +19,11 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 // Overridable for tests / future host changes (must end without a trailing slash).
 const API_BASE = process.env.ZAI_API_BASE || 'https://api.z.ai/api';
 
@@ -43,6 +44,8 @@ export const DEFAULTS = Object.freeze({
   baseBackoffMs: 5000,      // transient-error backoff base (doubles, capped)
   maxBackoffMs: 300000,     // 5 minutes
   useMaxAttempts: 3,        // retries per consume attempt (same requestId)
+  alertAfterSec: 600,       // unreachable this long before a Telegram message
+  alertRepeatSec: 43200,    // reminder while still broken (12 hours)
 });
 
 // --------------------------------------------------------------------------
@@ -394,6 +397,70 @@ function describeGrant(g, ctx) {
 }
 
 // --------------------------------------------------------------------------
+// Telegram alerts (optional)
+// --------------------------------------------------------------------------
+
+/**
+ * Text to send now for an ongoing problem, or null. Pure.
+ * problem = { kind: 'auth'|'network', sinceMs, alertedAtMs, alertedKind }
+ * A refused key is reported at once (it does not heal by itself); an
+ * unreachable API only after alertAfterSec.
+ */
+export function nextAlert(problem, nowMs, config) {
+  const { kind, sinceMs, alertedAtMs, alertedKind = kind } = problem;
+  const age = nowMs - sinceMs;
+  const newlyRefused = kind === 'auth' && alertedKind !== 'auth';
+  if (alertedAtMs === null) {
+    if (kind !== 'auth' && age < config.alertAfterSec * 1000) return null;
+  } else if (!newlyRefused && nowMs - alertedAtMs < config.alertRepeatSec * 1000) {
+    return null;
+  }
+  const since = age >= 60000 ? ` Broken for ${formatDuration(age)}.` : '';
+  return kind === 'auth'
+    ? `zai-quota-guard: Z.ai refused the key. Free quota resets are not used until it gets a valid key.${since}`
+    : `zai-quota-guard: cannot reach Z.ai. Free quota resets are not used meanwhile; it keeps trying.${since}`;
+}
+
+/** Send one message. Never throws and never logs the URL, which holds the bot token. */
+async function sendTelegram(ctx, text) {
+  const { token, chatId, apiBase } = ctx.config.telegram;
+  try {
+    const res = await fetch(`${apiBase}/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(ctx.config.fetchTimeoutMs),
+    });
+    const ok = res.ok && (await res.json()).ok === true;
+    log(ok ? 'alert' : 'error', ok ? `telegram: sent "${text}"` : `telegram: not sent (HTTP ${res.status})`);
+    return ok;
+  } catch (e) {
+    log('error', `telegram: not sent (${e && e.name ? e.name : 'error'})`);
+    return false;
+  }
+}
+
+async function reportProblem(ctx, kind) {
+  if (!ctx.config.telegram || ctx.once) return;
+  if (!ctx.problem) ctx.problem = { kind, sinceMs: Date.now(), alertedAtMs: null };
+  ctx.problem.kind = kind;
+  const text = nextAlert(ctx.problem, Date.now(), ctx.config);
+  if (text && await sendTelegram(ctx, text)) {
+    ctx.problem.alertedAtMs = Date.now();
+    ctx.problem.alertedKind = kind;
+  }
+}
+
+async function reportWorking(ctx) {
+  if (!ctx.problem) return;
+  if (ctx.problem.alertedAtMs !== null) {
+    const text = `zai-quota-guard: works again, after ${formatDuration(Date.now() - ctx.problem.sinceMs)}.`;
+    if (!await sendTelegram(ctx, text)) return; // tried again after the next poll
+  }
+  ctx.problem = null;
+}
+
+// --------------------------------------------------------------------------
 // Cycle / main loop
 // --------------------------------------------------------------------------
 
@@ -486,7 +553,10 @@ async function main() {
     dryRun: !!config.dryRun,
     cooldownUntilMs: 0,
     consecutiveErrors: 0,
+    problem: null,
   };
+
+  if (config.testAlert) return await sendTelegram(ctx, 'zai-quota-guard: test message. It will write here when it cannot connect to Z.ai.') ? 0 : 1;
 
   const tz = config.grantTzOffsetMinutes;
   const tzStr = `${tz < 0 ? '-' : '+'}${String(Math.floor(Math.abs(tz) / 60)).padStart(2, '0')}:${String(Math.abs(tz) % 60).padStart(2, '0')}`;
@@ -497,6 +567,7 @@ async function main() {
     try {
       const { delayMs } = await runCycle(ctx);
       ctx.consecutiveErrors = 0;
+      await reportWorking(ctx);
       backoffMs = 0;
       if (ctx.once) {
         log('exit', '--once cycle complete');
@@ -506,6 +577,12 @@ async function main() {
     } catch (e) {
       if (e instanceof AuthError) {
         log('fatal', `${e.message}`);
+        if (config.telegram && !ctx.once) {
+          // Exiting would only restart in a loop and forget that a message was sent.
+          await reportProblem(ctx, 'auth');
+          await sleep(ctx.config.maxBackoffMs);
+          continue;
+        }
         log('exit', 'authentication failed — exiting with code 1 so the supervisor (cron/systemd) can restart with a fresh token');
         return 1;
       }
@@ -516,6 +593,7 @@ async function main() {
         log('exit', '--once cycle failed');
         return 1;
       }
+      await reportProblem(ctx, 'network');
       await sleep(backoffMs);
     }
   }
@@ -525,7 +603,7 @@ async function main() {
 // CLI parsing / help
 // --------------------------------------------------------------------------
 
-function parseConfig(argv, env) {
+export function parseConfig(argv, env) {
   const config = { ...DEFAULTS };
   const errors = [];
 
@@ -533,6 +611,7 @@ function parseConfig(argv, env) {
     const a = argv[i];
     if (a === '--once') config.once = true;
     else if (a === '--dry-run') config.dryRun = true;
+    else if (a === '--test-alert') config.testAlert = true;
     else if (a === '--help' || a === '-h') config.help = true;
     else if (a === '--token') {
       const v = argv[++i];
@@ -562,6 +641,25 @@ function parseConfig(argv, env) {
   num('GRANT_TZ_OFFSET_MINUTES', 'grantTzOffsetMinutes', -720, 840);
   num('FETCH_TIMEOUT_MS', 'fetchTimeoutMs', 1000, 120000);
   num('COOLDOWN_SEC', 'cooldownSec', 0, 3600);
+  num('ALERT_AFTER_SEC', 'alertAfterSec', 0, 86400);
+  num('ALERT_REPEAT_SEC', 'alertRepeatSec', 60, 604800);
+  num('RETRY_BASE_MS', 'baseBackoffMs', 10, 300000);
+  num('RETRY_MAX_MS', 'maxBackoffMs', 10, 3600000);
+
+  let botToken = env.TELEGRAM_BOT_TOKEN || '';
+  if (!botToken && env.TELEGRAM_BOT_TOKEN_FILE) {
+    try {
+      botToken = readFileSync(env.TELEGRAM_BOT_TOKEN_FILE, 'utf8').trim();
+    } catch (e) {
+      errors.push(`TELEGRAM_BOT_TOKEN_FILE cannot be read (${e.code})`);
+    }
+  }
+  const chatId = env.TELEGRAM_CHAT_ID || '';
+  if (botToken && chatId) {
+    config.telegram = { token: botToken, chatId, apiBase: env.TELEGRAM_API_BASE || 'https://api.telegram.org' };
+  } else if (botToken || chatId || config.testAlert) {
+    errors.push('Telegram alerts need both TELEGRAM_CHAT_ID and TELEGRAM_BOT_TOKEN (or TELEGRAM_BOT_TOKEN_FILE)');
+  }
 
   if (!config.token && env.ZAI_TOKEN) config.token = env.ZAI_TOKEN;
 
@@ -590,9 +688,14 @@ Flags:
   --token <token>   Bearer token (alternative to the ZAI_TOKEN env var)
   --once            single poll + decision + exit (exit 1 on auth/cycle failure)
   --dry-run         evaluate and log decisions but never POST /use
+  --test-alert      send one Telegram test message, then exit
   -h, --help        show this help
 
 Environment (all optional except ZAI_TOKEN; invalid values are a hard error):
+  TELEGRAM_CHAT_ID          chat that gets a message when z.ai cannot be used
+  TELEGRAM_BOT_TOKEN        bot token; or TELEGRAM_BOT_TOKEN_FILE=<path>
+  ALERT_AFTER_SEC           unreachable this long before a message (default 600)
+  ALERT_REPEAT_SEC          reminder interval while broken (default 43200)
   ZAI_TOKEN                 Bearer token (required unless --token is given)
   POLL_INTERVAL_SEC         seconds between polls            (default 60, min 5)
   EXPIRING_SOON_SEC         "expires soon" window in seconds (default 120)

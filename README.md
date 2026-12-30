@@ -184,6 +184,23 @@ that is a bigger decision than this bot should make. They are counted and
 logged (`weekResets=N present — weekly grants are never auto-consumed`) so you
 can consume one manually from the z.ai console.
 
+## Telegram alerts
+
+Set `TELEGRAM_CHAT_ID` and `TELEGRAM_BOT_TOKEN` (or `TELEGRAM_BOT_TOKEN_FILE`,
+a mounted file) and the monitor writes to that chat:
+
+- at once when z.ai refuses the token;
+- after `ALERT_AFTER_SEC` (default 600) of failed polls when z.ai is unreachable;
+- again every `ALERT_REPEAT_SEC` (default 43200, 12 hours) while it stays broken;
+- once when it works again.
+
+With alerts on, a refused token no longer ends the process: it keeps retrying
+every 5 minutes. `--once` never sends messages. Check the setup with
+`node index.js --test-alert`.
+
+A coding-plan API key works as `ZAI_TOKEN` for reading quota and grants, and
+does not expire with the web login.
+
 ## Running under systemd
 
 ```ini
@@ -237,4 +254,5 @@ Two suites, zero dependencies, no real API calls:
 - The token is passed via an environment variable or `--token`; `--token` is
   visible in process listings (`ps`), so prefer `ZAI_TOKEN` on shared machines.
 - The script only ever reads quota/grant state and POSTs the grant-consume
-  endpoint; it performs no other writes and sends no telemetry anywhere.
+  endpoint; it performs no other writes and sends no telemetry anywhere. With
+  Telegram alerts on it also sends those messages to api.telegram.org.
