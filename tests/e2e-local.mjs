@@ -28,7 +28,7 @@ function shanghaiStr(deltaMs) {
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
 }
 
-function startMock({ pct }) {
+function startMock({ pct, refuseUse = false }) {
   const state = { usePosts: [], consumed: false };
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -76,6 +76,10 @@ function startMock({ pct }) {
       req.on('end', () => {
         const parsed = JSON.parse(body);
         state.usePosts.push({ headers: req.headers, body: parsed });
+        if (refuseUse) {
+          send({ code: 500, msg: 'reset record is locked', success: false });
+          return;
+        }
         state.consumed = true;
         send({ code: 200, msg: 'success', success: true, data: true });
       });
@@ -217,8 +221,8 @@ function startTelegram({ failFirst = 0 } = {}) {
 }
 
 /** Run the monitor (not --once) until `until()` is true or 10 s passed; then stop it. */
-async function runMonitor(env, until) {
-  const child = spawn(process.execPath, [INDEX, '--dry-run'], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+async function runMonitor(env, until, args = ['--dry-run']) {
+  const child = spawn(process.execPath, [INDEX, ...args], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let all = '';
   let exited = null;
   child.stdout.on('data', (c) => { all += c; });
@@ -297,6 +301,31 @@ await scenario('telegram: a failed send is tried again', async () => {
     assert.equal(tg.sent.length, 1, all);
     assert.equal(tg.calls(), 3);
     assert.ok(!all.includes(TG_TOKEN), 'bot token in the log');
+  } finally { api.server.close(); tg.server.close(); }
+});
+
+await scenario('telegram: Z.ai refuses to use a reset -> ONE message per reset, with the reason and the time left', async () => {
+  const api = await startMock({ pct: 98, refuseUse: true });
+  const tg = await startTelegram();
+  try {
+    const { alive, all } = await runMonitor({ ...tgEnv(tg), POLL_INTERVAL_SEC: '5', COOLDOWN_SEC: '0', ZAI_TOKEN: GOOD_TOKEN, ZAI_API_BASE: `http://127.0.0.1:${api.server.address().port}/api` }, () => api.state.usePosts.length >= 2, []);
+    assert.ok(alive, all);
+    assert.ok(api.state.usePosts.length >= 2, `it keeps trying\n${all}`);
+    assert.equal(tg.sent.length, 1, all);
+    assert.match(tg.sent[0].body.text, /could not use a free quota reset/);
+    assert.match(tg.sent[0].body.text, /reset record is locked/);
+    assert.match(tg.sent[0].body.text, /expires in (1m0s|\d+s)\./);
+    assert.ok(!tg.sent[0].body.text.includes(GOOD_TOKEN));
+  } finally { api.server.close(); tg.server.close(); }
+});
+
+await scenario('telegram: a reset that is used -> no message', async () => {
+  const api = await startMock({ pct: 98 });
+  const tg = await startTelegram();
+  try {
+    const { all } = await runMonitor({ ...tgEnv(tg), ZAI_TOKEN: GOOD_TOKEN, ZAI_API_BASE: `http://127.0.0.1:${api.server.address().port}/api` }, () => api.state.usePosts.length >= 1, []);
+    assert.equal(api.state.usePosts.length, 1, all);
+    assert.equal(tg.sent.length, 0, all);
   } finally { api.server.close(); tg.server.close(); }
 });
 

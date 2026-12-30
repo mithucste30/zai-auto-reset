@@ -193,6 +193,8 @@ a mounted file) and the monitor writes to that chat:
 - after `ALERT_AFTER_SEC` (default 600) of failed polls when z.ai is unreachable;
 - again every `ALERT_REPEAT_SEC` (default 43200, 12 hours) while it stays broken;
 - once when it works again.
+- once per reset when z.ai refuses to use it, with the reason and the time left,
+  so that you can use it by hand; the monitor keeps trying.
 
 With alerts on, a refused token no longer ends the process: it keeps retrying
 every 5 minutes. `--once` never sends messages. Check the setup with

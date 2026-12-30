@@ -23,7 +23,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 // Overridable for tests / future host changes (must end without a trailing slash).
 const API_BASE = process.env.ZAI_API_BASE || 'https://api.z.ai/api';
 
@@ -357,9 +357,11 @@ async function consumeGrant(ctx, grant, rule, reason) {
         return true;
       }
       log('error', `consume rejected (terminal) recordId=${grant.recordId} requestId=${requestId} code=${r.code} msg=${JSON.stringify(r.msg)} — not retrying this attempt`);
+      ctx.refusal = String(r.msg || `code ${r.code}`);
       return false;
     } catch (e) {
       if (e instanceof AuthError) throw e;
+      ctx.refusal = 'no usable answer';
       log('error', `consume attempt ${attempt}/${ctx.config.useMaxAttempts} failed (transient): ${e.message} — ${attempt < ctx.config.useMaxAttempts ? 'retrying with the SAME requestId (idempotency key)' : 'giving up this attempt'}`);
       if (attempt < ctx.config.useMaxAttempts) await sleep(2000 * attempt);
     }
@@ -451,6 +453,16 @@ async function reportProblem(ctx, kind) {
   }
 }
 
+/** Using a reset failed although Z.ai can be reached: say it once per reset, while there is time to use it by hand. */
+async function reportRefusedReset(ctx, grant) {
+  if (!ctx.config.telegram || ctx.once || ctx.refusedGrants.has(grant.recordId)) return;
+  const left = formatDuration(Math.max(0, grant.expiresAtMs - Date.now()));
+  const why = (ctx.refusal || 'unknown reason').slice(0, 120);
+  if (await sendTelegram(ctx, `zai-quota-guard: could not use a free quota reset (Z.ai: ${why}). It expires in ${left}. It keeps trying; to be safe, use the reset by hand on the Z.ai page.`)) {
+    ctx.refusedGrants.add(grant.recordId);
+  }
+}
+
 async function reportWorking(ctx) {
   if (!ctx.problem) return;
   if (ctx.problem.alertedAtMs !== null) {
@@ -494,6 +506,7 @@ async function runCycle(ctx) {
       const consumed = await consumeGrant(ctx, decision.grant, decision.rule, decision.reason);
       ctx.cooldownUntilMs = Date.now() + ctx.config.cooldownSec * 1000;
       log('use', `cooldown ${ctx.config.cooldownSec}s — rule evaluation paused so the refreshed quota becomes visible`);
+      if (!consumed) await reportRefusedReset(ctx, decision.grant);
       if (consumed) {
         try {
           const re = await fetchQuotaView(ctx);
@@ -554,6 +567,8 @@ async function main() {
     cooldownUntilMs: 0,
     consecutiveErrors: 0,
     problem: null,
+    refusal: '',
+    refusedGrants: new Set(), // recordIds already reported
   };
 
   if (config.testAlert) return await sendTelegram(ctx, 'zai-quota-guard: test message. It will write here when it cannot connect to Z.ai.') ? 0 : 1;
