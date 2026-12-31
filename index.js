@@ -11,6 +11,11 @@
  *                      expires within EXPIRING_SOON_SEC (default 120s),
  *                      provided usage >= MIN_USAGE_PCT (default 1)
  *
+ * Weekly resets are a separate, much stricter rule, off by default: with
+ * WEEKLY_THRESHOLD_PCT=99 one is used when the WEEKLY quota is at 99% or more,
+ * and never for any other reason (not to save it from expiring, not for a full
+ * 5-hour window).
+ *
  * Unofficial tool: it talks to the private https://api.z.ai/api endpoints the
  * z.ai web console uses. Those endpoints may change without notice.
  *
@@ -23,7 +28,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const VERSION = '1.1.1';
+const VERSION = '1.2.0';
 // Overridable for tests / future host changes (must end without a trailing slash).
 const API_BASE = process.env.ZAI_API_BASE || 'https://api.z.ai/api';
 
@@ -35,6 +40,7 @@ export const DEFAULTS = Object.freeze({
   pollIntervalSec: 60,      // seconds between polls
   expiringSoonSec: 120,     // "expires soon" window for the expiring-grant rule
   thresholdPct: 93,         // high-usage consume threshold
+  weeklyThresholdPct: null, // null = weekly resets are never used
   minUsagePct: 1,           // below this, the expiring-grant rule is skipped
   grantTzOffsetMinutes: 480,// timezone of grant expireTime strings (UTC+8)
   fetchTimeoutMs: 15000,    // per-request timeout (AbortController)
@@ -105,12 +111,20 @@ export function formatDuration(ms) {
 /**
  * Extract the 5-hour quota from the quota-limit response data.
  * The 5h limit is identified by type === "TOKENS_LIMIT" && unit === 3.
- * Unknown limit types (unit 5 MCP, unit 6 weekly, ...) are ignored.
  * Returns { percentage, nextResetTimeMs } or null when not found/invalid.
  */
 export function extractQuota(data) {
+  return tokensLimit(data, 3);
+}
+
+/** The weekly quota (TOKENS_LIMIT, unit 6), same shape; null on a plan without one. */
+export function extractWeeklyQuota(data) {
+  return tokensLimit(data, 6);
+}
+
+function tokensLimit(data, unit) {
   const limits = data && Array.isArray(data.limits) ? data.limits : [];
-  const limit = limits.find((l) => l && l.type === 'TOKENS_LIMIT' && l.unit === 3) || null;
+  const limit = limits.find((l) => l && l.type === 'TOKENS_LIMIT' && l.unit === unit) || null;
   if (!limit) return null;
   const percentage = Number(limit.percentage);
   if (!Number.isFinite(percentage)) return null;
@@ -119,11 +133,11 @@ export function extractQuota(data) {
 }
 
 /**
- * Normalize fiveHourResets into a stable shape. `usable` requires
+ * Normalize fiveHourResets (or weekResets) into a stable shape. `usable` requires
  * available === true AND a parseable expireTime strictly in the future.
  */
-export function normalizeGrants(data, nowMs, offsetMinutes = 480) {
-  const raw = data && Array.isArray(data.fiveHourResets) ? data.fiveHourResets : [];
+export function normalizeGrants(data, nowMs, offsetMinutes = 480, key = 'fiveHourResets') {
+  const raw = data && Array.isArray(data[key]) ? data[key] : [];
   return raw.map((g) => {
     const available = g && g.available === true;
     const expires = parseGrantTime(g && g.expireTime, offsetMinutes);
@@ -209,6 +223,28 @@ export function decide({ quota, usable, nowMs, config = {}, cooldownUntilMs = 0 
   return {
     action: 'none', kind: 'below-threshold', rule: null, grant: soonest,
     reason: `usage ${pct}% < threshold ${cfg.thresholdPct}%; soonest grant expires in ${formatDuration(secsLeft * 1000)} (> ${cfg.expiringSoonSec}s)`,
+  };
+}
+
+/**
+ * The weekly rule (pure). One reason only: the weekly quota is at
+ * weeklyThresholdPct or more. There is no expiring rule here on purpose: a
+ * weekly reset that is not needed is left to lapse.
+ */
+export function decideWeekly({ weekly, usable, nowMs, config = {}, cooldownUntilMs = 0 }) {
+  const cfg = { ...DEFAULTS, ...config };
+  const none = (kind, reason) => ({ action: 'none', kind, rule: null, grant: null, reason });
+  if (cfg.weeklyThresholdPct === null) return none('weekly-off', 'weekly resets are not used (WEEKLY_THRESHOLD_PCT is not set)');
+  if (nowMs < cooldownUntilMs) return none('cooldown', 'cooldown after a previous consume');
+  const grant = Array.isArray(usable) && usable.length > 0 ? usable[0] : null;
+  if (!grant) return none('no-usable-grants', 'no usable weekly resets');
+  if (!weekly || !Number.isFinite(weekly.percentage)) return none('quota-unavailable', 'the weekly percentage is not known');
+  if (weekly.percentage < cfg.weeklyThresholdPct) {
+    return none('below-threshold', `week ${weekly.percentage}% < WEEKLY_THRESHOLD_PCT ${cfg.weeklyThresholdPct}% — weekly reset #${grant.recordId} is kept`);
+  }
+  return {
+    action: 'consume', kind: 'weekly-high-usage', rule: 'weekly-high-usage', grant,
+    reason: `week ${weekly.percentage}% >= WEEKLY_THRESHOLD_PCT ${cfg.weeklyThresholdPct}% — using weekly reset #${grant.recordId}`,
   };
 }
 
@@ -312,7 +348,7 @@ async function fetchQuotaView(ctx) {
   if (!r.ok) {
     throw new TransientError(`quota endpoint returned code=${r.code} msg=${JSON.stringify(r.msg)} (HTTP ${r.httpStatus})`);
   }
-  return { quota: extractQuota(r.data), level: r.data && r.data.level != null ? r.data.level : null };
+  return { quota: extractQuota(r.data), weekly: extractWeeklyQuota(r.data), level: r.data && r.data.level != null ? r.data.level : null };
 }
 
 async function fetchGrantsView(ctx) {
@@ -322,11 +358,8 @@ async function fetchGrantsView(ctx) {
   }
   const nowMs = Date.now();
   const grants = normalizeGrants(r.data, nowMs, ctx.config.grantTzOffsetMinutes);
-  return {
-    grants,
-    usable: usableGrants(grants),
-    weekResets: r.data && Array.isArray(r.data.weekResets) ? r.data.weekResets.length : 0,
-  };
+  const weekGrants = normalizeGrants(r.data, nowMs, ctx.config.grantTzOffsetMinutes, 'weekResets');
+  return { grants, usable: usableGrants(grants), weekGrants, weekUsable: usableGrants(weekGrants) };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -337,7 +370,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * that attempt and cleared after a terminal result (mirrors the official UI).
  * Returns true on success, false on terminal rejection or exhausted retries.
  */
-async function consumeGrant(ctx, grant, rule, reason) {
+async function consumeGrant(ctx, grant, rule, reason, resetType = 'FIVE_HOUR') {
   const requestId = randomUUID();
   log('use', `rule=${rule} consume recordId=${grant.recordId} grantType=${grant.grantType} requestId=${requestId} — ${reason}`);
   for (let attempt = 1; attempt <= ctx.config.useMaxAttempts; attempt++) {
@@ -346,7 +379,7 @@ async function consumeGrant(ctx, grant, rule, reason) {
         method: 'POST',
         body: {
           targetType: 'PERSONAL',
-          resetType: 'FIVE_HOUR',
+          resetType,
           recordId: grant.recordId,
           requestId,
           grantType: grant.grantType,
@@ -423,8 +456,12 @@ export function nextAlert(problem, nowMs, config) {
     : `zai-quota-guard: cannot reach Z.ai. Free quota resets are not used meanwhile; it keeps trying.${since}`;
 }
 
+/** Two services may write to the same chat: ACCOUNT_NAME says which account a message is about. */
+const withName = (ctx, text) => (ctx.config.accountName ? text.replace(/^zai-quota-guard/, `zai-quota-guard (${ctx.config.accountName})`) : text);
+
 /** Send one message. Never throws and never logs the URL, which holds the bot token. */
-async function sendTelegram(ctx, text) {
+async function sendTelegram(ctx, plain) {
+  const text = withName(ctx, plain);
   const { token, chatId, apiBase } = ctx.config.telegram;
   try {
     const res = await fetch(`${apiBase}/bot${token}/sendMessage`, {
@@ -454,12 +491,13 @@ async function reportProblem(ctx, kind) {
 }
 
 /** Using a reset failed although Z.ai can be reached: say it once per reset, while there is time to use it by hand. */
-async function reportRefusedReset(ctx, grant) {
-  if (!ctx.config.telegram || ctx.once || ctx.refusedGrants.has(grant.recordId)) return;
+async function reportRefusedReset(ctx, grant, name = 'quota') {
+  const id = `${name}:${grant.recordId}`;
+  if (!ctx.config.telegram || ctx.once || ctx.refusedGrants.has(id)) return;
   const left = formatDuration(Math.max(0, grant.expiresAtMs - Date.now()));
   const why = (ctx.refusal || 'unknown reason').slice(0, 120);
-  if (await sendTelegram(ctx, `zai-quota-guard: could not use a free quota reset (Z.ai: ${why}). It expires in ${left}. It keeps trying; to be safe, use the reset by hand on the Z.ai page.`)) {
-    ctx.refusedGrants.add(grant.recordId);
+  if (await sendTelegram(ctx, `zai-quota-guard: could not use a free ${name} reset (Z.ai: ${why}). It expires in ${left}. It keeps trying; to be safe, use the reset by hand on the Z.ai page.`)) {
+    ctx.refusedGrants.add(id);
   }
 }
 
@@ -476,6 +514,47 @@ async function reportWorking(ctx) {
 // Cycle / main loop
 // --------------------------------------------------------------------------
 
+/**
+ * Use a weekly reset if its rule says so. It is worth far more than a 5-hour
+ * one and cannot be given back, so the percentage is read a second time right
+ * before it is used. Returns the quota view read after a use, else null.
+ */
+async function weeklyStep(ctx, weekly, usable) {
+  const ask = (w) => decideWeekly({ weekly: w, usable, nowMs: Date.now(), config: ctx.config, cooldownUntilMs: ctx.cooldownUntilMs });
+  const first = ask(weekly);
+  if (first.action !== 'consume') {
+    if (first.kind === 'below-threshold' || first.kind === 'quota-unavailable') log('decide', `weekly: action=none kind=${first.kind} — ${first.reason}`);
+    return null;
+  }
+  const again = await fetchQuotaView(ctx);
+  const sure = ask(again.weekly);
+  if (sure.action !== 'consume') {
+    log('error', `weekly: ${weekly.percentage}% not confirmed by a second reading (${again.weekly ? `${again.weekly.percentage}%` : 'none'}) — the weekly reset is kept`);
+    return null;
+  }
+  if (ctx.dryRun) {
+    log('use', `dry-run: would consume recordId=${sure.grant.recordId} grantType=${sure.grant.grantType} rule=${sure.rule} — ${sure.reason}`);
+    return null;
+  }
+  const consumed = await consumeGrant(ctx, sure.grant, sure.rule, sure.reason, 'WEEK');
+  ctx.cooldownUntilMs = Date.now() + ctx.config.cooldownSec * 1000;
+  if (!consumed) {
+    await reportRefusedReset(ctx, sure.grant, 'weekly');
+    return null;
+  }
+  let view = null;
+  try {
+    view = await fetchQuotaView(ctx);
+  } catch (e) {
+    if (e instanceof AuthError) throw e;
+    log('error', `reading the quota after the weekly reset failed (non-fatal): ${e.message}`);
+  }
+  const now = view && view.weekly ? `${view.weekly.percentage}%` : 'not known';
+  log('use', `weekly reset used, week=${now}`);
+  if (ctx.config.telegram && !ctx.once) await sendTelegram(ctx, `zai-quota-guard: used the free weekly reset at ${again.weekly.percentage}% of the week. The week is at ${now} now.`);
+  return view;
+}
+
 async function runCycle(ctx) {
   // 1. quota
   const qv = await fetchQuotaView(ctx);
@@ -487,9 +566,14 @@ async function runCycle(ctx) {
   // 2. grants
   const gv = await fetchGrantsView(ctx);
   for (const g of gv.grants) log('grant', describeGrant(g, ctx));
-  if (gv.weekResets > 0) log('grant', `weekResets=${gv.weekResets} present — weekly grants are never auto-consumed (out of scope)`);
+  for (const g of gv.weekGrants) log('grant', `weekly ${describeGrant(g, ctx)}`);
 
-  // 3. evaluate
+  // 3. the weekly reset first: it has its own strict rule, and it also empties the 5-hour window
+  const after = await weeklyStep(ctx, qv.weekly, gv.weekUsable);
+  if (after) currentQuota = after.quota || currentQuota;
+  const weekly = after ? after.weekly : qv.weekly;
+
+  // 4. evaluate the 5-hour rules
   const decision = decide({
     quota: currentQuota,
     usable: gv.usable,
@@ -498,7 +582,7 @@ async function runCycle(ctx) {
     cooldownUntilMs: ctx.cooldownUntilMs,
   });
 
-  // 4. maybe consume (one grant per cycle)
+  // 5. maybe consume (one grant per cycle)
   if (decision.action === 'consume') {
     if (ctx.dryRun) {
       log('use', `dry-run: would consume recordId=${decision.grant.recordId} grantType=${decision.grant.grantType} rule=${decision.rule} — ${decision.reason}`);
@@ -526,11 +610,12 @@ async function runCycle(ctx) {
     log('decide', `action=none kind=${decision.kind} — ${decision.reason}`);
   }
 
-  // 5. one clean status line
+  // 6. one clean status line
   const soonest = gv.usable.length > 0 ? gv.usable[0] : null;
   const bits = [
     `pct=${currentQuota ? `${currentQuota.percentage}%` : '?'}`,
     `windowResetsAt=${windowStr(currentQuota)}`,
+    ...(weekly ? [`week=${weekly.percentage}% weekResetsAt=${windowStr(weekly)} weekGrants(usable)=${gv.weekUsable.length}`] : []),
     `grants(usable)=${gv.usable.length}${gv.grants.length > 0 ? ` total=${gv.grants.length}` : ''}`,
     soonest
       ? `soonestExpires=${formatAtOffset(soonest.expiresAtMs, ctx.config.grantTzOffsetMinutes)} in=${formatDuration(soonest.expiresAtMs - Date.now())}`
@@ -575,7 +660,7 @@ async function main() {
 
   const tz = config.grantTzOffsetMinutes;
   const tzStr = `${tz < 0 ? '-' : '+'}${String(Math.floor(Math.abs(tz) / 60)).padStart(2, '0')}:${String(Math.abs(tz) % 60).padStart(2, '0')}`;
-  log('start', `zai-quota-guard v${VERSION} pid=${process.pid} mode=${ctx.once ? 'once' : 'monitor'}${ctx.dryRun ? ' dry-run' : ''} poll=${config.pollIntervalSec}s threshold=${config.thresholdPct}% expiringSoon=${config.expiringSoonSec}s minUsage=${config.minUsagePct}% grantTz=UTC${tzStr} fetchTimeout=${config.fetchTimeoutMs}ms cooldown=${config.cooldownSec}s token=***${config.token.slice(-4)}`);
+  log('start', `zai-quota-guard v${VERSION} pid=${process.pid} mode=${ctx.once ? 'once' : 'monitor'}${ctx.dryRun ? ' dry-run' : ''} poll=${config.pollIntervalSec}s threshold=${config.thresholdPct}% weekly=${config.weeklyThresholdPct === null ? 'off' : `${config.weeklyThresholdPct}%`}${config.accountName ? ` account=${config.accountName}` : ''} expiringSoon=${config.expiringSoonSec}s minUsage=${config.minUsagePct}% grantTz=UTC${tzStr} fetchTimeout=${config.fetchTimeoutMs}ms cooldown=${config.cooldownSec}s token=***${config.token.slice(-4)}`);
 
   let backoffMs = 0;
   for (;;) {
@@ -653,6 +738,7 @@ export function parseConfig(argv, env) {
   num('EXPIRING_SOON_SEC', 'expiringSoonSec', 0, 86400);
   num('THRESHOLD_PCT', 'thresholdPct', 0, 100);
   num('MIN_USAGE_PCT', 'minUsagePct', 0, 100);
+  num('WEEKLY_THRESHOLD_PCT', 'weeklyThresholdPct', 90, 100); // under 90 is surely a typing mistake, and a weekly reset cannot be given back
   num('GRANT_TZ_OFFSET_MINUTES', 'grantTzOffsetMinutes', -720, 840);
   num('FETCH_TIMEOUT_MS', 'fetchTimeoutMs', 1000, 120000);
   num('COOLDOWN_SEC', 'cooldownSec', 0, 3600);
@@ -660,6 +746,8 @@ export function parseConfig(argv, env) {
   num('ALERT_REPEAT_SEC', 'alertRepeatSec', 60, 604800);
   num('RETRY_BASE_MS', 'baseBackoffMs', 10, 300000);
   num('RETRY_MAX_MS', 'maxBackoffMs', 10, 3600000);
+
+  if (env.ACCOUNT_NAME) config.accountName = env.ACCOUNT_NAME.trim().slice(0, 40);
 
   let botToken = env.TELEGRAM_BOT_TOKEN || '';
   if (!botToken && env.TELEGRAM_BOT_TOKEN_FILE) {
@@ -715,6 +803,9 @@ Environment (all optional except ZAI_TOKEN; invalid values are a hard error):
   POLL_INTERVAL_SEC         seconds between polls            (default 60, min 5)
   EXPIRING_SOON_SEC         "expires soon" window in seconds (default 120)
   THRESHOLD_PCT             high-usage consume threshold, %  (default 93)
+  WEEKLY_THRESHOLD_PCT      use a WEEKLY reset when the week is this full, 90 to 100
+                            (default: not set = weekly resets are never used)
+  ACCOUNT_NAME              name in the messages, for more than one account
   MIN_USAGE_PCT             minimum usage for the expiring-grant rule, % (default 1;
                             set 0 for literal spec behavior: consume even at 0% usage)
   GRANT_TZ_OFFSET_MINUTES   offset of grant expireTime strings (default 480 = UTC+8,
@@ -729,7 +820,8 @@ Behavior notes:
     logged immediately; rule evaluation then pauses for COOLDOWN_SEC.
   - HTTP 401/403 or API code 1001 => fatal, exit 1 (let your supervisor restart).
   - Transient errors => exponential backoff 5s..300s, keeps running.
-  - weekResets (weekly grants) are logged but never auto-consumed.
+  - Weekly resets are used only with WEEKLY_THRESHOLD_PCT, only at that share of the
+    week, after a second reading; never because they are about to expire.
 
 This script prints [poll] status lines, per-grant [grant] lines, [use] decision
 and result lines, and [error] lines — plain text, no colors, log-file friendly.`);

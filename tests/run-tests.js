@@ -8,9 +8,11 @@ import {
   DEFAULTS,
   parseGrantTime,
   extractQuota,
+  extractWeeklyQuota,
   normalizeGrants,
   usableGrants,
   decide,
+  decideWeekly,
   nextPollDelayMs,
   formatDuration,
   formatAtOffset,
@@ -304,6 +306,52 @@ test('parseConfig: only one of the two Telegram settings is an error', () => {
   assert.throws(() => parseConfig([], { ZAI_TOKEN: 'x', TELEGRAM_BOT_TOKEN: 'y' }), /TELEGRAM_CHAT_ID/);
   assert.throws(() => parseConfig([], { ZAI_TOKEN: 'x', TELEGRAM_CHAT_ID: '42', TELEGRAM_BOT_TOKEN_FILE: '/nonexistent' }), /TELEGRAM_BOT_TOKEN_FILE/);
   assert.equal(parseConfig([], { ZAI_TOKEN: 'x' }).telegram, undefined);
+});
+
+// ---------------------------------------------------------------- weekly reset
+
+const week = (percentage) => ({ percentage, nextResetTimeMs: NOW + 5 * 24 * HOUR });
+const weekGrants = (expiresAtMs) => usableGrants(normalizeGrants({ weekResets: [grant(16, expiresAtMs, { grantType: 'GLOBAL' })] }, NOW, 480, 'weekResets'));
+const weekly = (pct, { left = 72 * HOUR, config = { weeklyThresholdPct: 99 }, ...more } = {}) =>
+  decideWeekly({ weekly: pct === null ? null : week(pct), usable: weekGrants(NOW + left), nowMs: NOW, config, ...more });
+
+test('extractWeeklyQuota: reads TOKENS_LIMIT unit=6 and nothing else; a plan without a weekly limit gives null', () => {
+  const five = { type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage: 43, nextResetTime: 1 };
+  assert.deepEqual(extractWeeklyQuota({ limits: [five, { type: 'TIME_LIMIT', unit: 6, percentage: 77 }, { type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage: 8, nextResetTime: 9 }] }), { percentage: 8, nextResetTimeMs: 9 });
+  assert.equal(extractWeeklyQuota({ limits: [five] }), null);
+  assert.equal(extractWeeklyQuota({ limits: [{ type: 'TOKENS_LIMIT', unit: 6, percentage: 'x' }] }), null);
+});
+
+test('decideWeekly: used at 99% and 100% of the week, not at 98.9%', () => {
+  for (const pct of [99, 100]) assert.deepEqual([weekly(pct).action, weekly(pct).rule, weekly(pct).grant.recordId], ['consume', 'weekly-high-usage', 16]);
+  for (const pct of [0, 8, 50, 98, 98.9]) assert.equal(weekly(pct).action, 'none', `${pct}%`);
+});
+
+test('decideWeekly: NEVER used early, not even when it is about to expire', () => {
+  for (const left of [HOUR, 60 * 1000, 1000]) assert.equal(weekly(98, { left }).action, 'none');
+});
+
+test('decideWeekly: off unless it is switched on', () => {
+  assert.equal(DEFAULTS.weeklyThresholdPct, null);
+  assert.deepEqual([weekly(100, { config: {} }).action, weekly(100, { config: {} }).kind], ['none', 'weekly-off']);
+});
+
+test('decideWeekly: nothing without a weekly reading, without a usable reset, or during the cooldown', () => {
+  assert.equal(weekly(null).action, 'none');
+  assert.equal(weekly(100, { left: -1000 }).action, 'none');
+  assert.equal(weekly(100, { cooldownUntilMs: NOW + 1000 }).kind, 'cooldown');
+});
+
+test('decide: a full 5-hour window never touches a weekly reset', () => {
+  const data = { fiveHourResets: [], weekResets: [grant(16, NOW + HOUR, { grantType: 'GLOBAL' })] };
+  assert.equal(decide({ quota: { percentage: 100, nextResetTimeMs: NOW + HOUR }, usable: usableGrants(normalizeGrants(data, NOW)), nowMs: NOW }).action, 'none');
+});
+
+test('parseConfig: WEEKLY_THRESHOLD_PCT is off by default and refuses anything under 90', () => {
+  const env = { ZAI_TOKEN: 't' };
+  assert.equal(parseConfig([], env).weeklyThresholdPct, null);
+  assert.equal(parseConfig([], { ...env, WEEKLY_THRESHOLD_PCT: '99' }).weeklyThresholdPct, 99);
+  for (const bad of ['9', '89', '101', 'x']) assert.throws(() => parseConfig([], { ...env, WEEKLY_THRESHOLD_PCT: bad }), /WEEKLY_THRESHOLD_PCT/);
 });
 
 // ---------------------------------------------------------------- runner
