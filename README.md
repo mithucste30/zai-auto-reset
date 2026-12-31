@@ -94,6 +94,8 @@ not silently fall back to defaults.
 | `POLL_INTERVAL_SEC` | — | `60` | Seconds between polls (min 5) |
 | `EXPIRING_SOON_SEC` | — | `120` | Grant counts as "expiring soon" within this many seconds |
 | `THRESHOLD_PCT` | — | `93` | High-usage consume threshold, percentage |
+| `WEEKLY_THRESHOLD_PCT` | — | not set | Use a weekly reset at this share of the WEEKLY quota (90 to 100); not set = never |
+| `ACCOUNT_NAME` | — | not set | Account name in the Telegram messages |
 | `MIN_USAGE_PCT` | — | `1` | Minimum usage for the expiring-grant rule (see below) |
 | `GRANT_TZ_OFFSET_MINUTES` | — | `480` | Offset of grant `expireTime` strings (480 = UTC+8, Asia/Shanghai) |
 | `FETCH_TIMEOUT_MS` | — | `15000` | Per-request timeout (AbortController) |
@@ -176,13 +178,24 @@ never crash the loop.
 - Exit `1`: missing/invalid config, auth failure, `--once` cycle failure,
   unexpected crash (wrapper restarts).
 
-## Weekly grants are out of scope
+## Weekly resets
 
-`weekResets` grants also reset the 5-hour window, but consuming them
-automatically is **not** implemented — they reset the weekly quota too and
-that is a bigger decision than this bot should make. They are counted and
-logged (`weekResets=N present — weekly grants are never auto-consumed`) so you
-can consume one manually from the z.ai console.
+A weekly reset empties the weekly quota and the 5-hour window. It is rare and
+cannot be given back, so its rule is much stricter than the 5-hour ones:
+
+- **Off by default.** Set `WEEKLY_THRESHOLD_PCT` (90 to 100, for example `99`) to
+  switch it on for this account.
+- It is used for **one reason only**: the weekly quota is at that share or more.
+- It is **never** used to save it from expiring, and never because the 5-hour
+  window is full. A weekly reset that is not needed is left to lapse.
+- The percentage is read a second time right before it is used. If the second
+  reading does not confirm it, the reset is kept.
+- With Telegram alerts on, one message says that it was used.
+
+The weekly resets an account holds are in the log (`[grant] weekly recordId=...`).
+
+For two accounts run two containers, each with its own `ZAI_TOKEN`; `ACCOUNT_NAME`
+(for example `Max`) then says in each message which account it is about.
 
 ## Telegram alerts
 

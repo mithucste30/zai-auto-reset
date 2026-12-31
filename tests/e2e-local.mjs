@@ -28,8 +28,8 @@ function shanghaiStr(deltaMs) {
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`;
 }
 
-function startMock({ pct, refuseUse = false }) {
-  const state = { usePosts: [], consumed: false };
+function startMock({ pct, refuseUse = false, weekPct = null, weekPctAgain = weekPct, noFive = false }) {
+  const state = { usePosts: [], consumed: false, quotaReads: 0 };
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const send = (obj) => {
@@ -41,13 +41,15 @@ function startMock({ pct, refuseUse = false }) {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/monitor/usage/quota/limit') {
+      state.quotaReads += 1;
       send({
         code: 200, msg: 'success', success: true,
         data: {
-          level: 'pro',
+          level: weekPct === null ? 'pro' : 'max',
           limits: [
             { type: 'TIME_LIMIT', unit: 5, number: 5, percentage: 3, nextResetTime: Date.now() + 3600_000 },
             { type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage: state.consumed ? 0 : pct, nextResetTime: Date.now() + (state.consumed ? 5 * 3600_000 : 45 * 60_000) },
+            ...(weekPct === null ? [] : [{ type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage: state.consumed ? 0 : state.quotaReads > 1 ? weekPctAgain : weekPct, nextResetTime: Date.now() + 6 * 86400_000 }]),
           ],
         },
       });
@@ -59,13 +61,13 @@ function startMock({ pct, refuseUse = false }) {
         data: {
           customerId: 1, targetType: 'PERSONAL',
           lastFiveHourResetTime: null, lastWeekResetTime: null,
-          fiveHourResets: [
+          fiveHourResets: noFive ? [] : [
             { recordId: 9001, grantType: 'DIRECT', expireTime: shanghaiStr(60 * 1000), available: true },   // soonest
             { recordId: 9002, grantType: 'DIRECT', expireTime: shanghaiStr(6 * 3600 * 1000), available: true },
             { recordId: 9003, grantType: 'DIRECT', expireTime: shanghaiStr(6 * 3600 * 1000), available: false },
             { recordId: 9004, grantType: 'DIRECT', expireTime: shanghaiStr(-3600 * 1000), available: true }, // expired
           ],
-          weekResets: [],
+          weekResets: weekPct === null ? [] : [{ recordId: 16, grantType: 'GLOBAL', expireTime: shanghaiStr(60 * 1000), available: !state.consumed }],
         },
       });
       return;
@@ -336,6 +338,80 @@ await scenario('telegram: --test-alert sends one message and exits', async () =>
     assert.equal(code, 0, err);
     assert.equal(tg.sent.length, 1);
   } finally { tg.server.close(); }
+});
+
+// ---------------------------------------------------------------- weekly reset
+
+const max = (api, more = {}) => ({ ZAI_TOKEN: GOOD_TOKEN, ZAI_API_BASE: `http://127.0.0.1:${api.server.address().port}/api`, WEEKLY_THRESHOLD_PCT: '99', ACCOUNT_NAME: 'Max', ...more });
+
+await scenario('weekly: 99% of the week -> the weekly reset is used once, as the web page does it, after a second reading', async () => {
+  const api = await startMock({ pct: 40, weekPct: 99, noFive: true });
+  try {
+    const { code, out } = await runOnce(max(api), []);
+    assert.equal(code, 0, out);
+    assert.equal(api.state.usePosts.length, 1, out);
+    const { requestId, ...body } = api.state.usePosts[0].body;
+    assert.deepEqual(body, { targetType: 'PERSONAL', resetType: 'WEEK', recordId: 16, grantType: 'GLOBAL' });
+    assert.match(requestId, UUID_RE);
+    assert.ok(api.state.quotaReads >= 3, 'read, read again before using it, read after it');
+    assert.match(out, /week=0%/);
+  } finally { api.server.close(); }
+});
+
+await scenario('weekly: 98% of the week, the reset expires in a minute, the 5-hour window is full -> not used', async () => {
+  const api = await startMock({ pct: 100, weekPct: 98, noFive: true });
+  try {
+    const { code, out } = await runOnce(max(api), []);
+    assert.equal(code, 0, out);
+    assert.equal(api.state.usePosts.length, 0, out);
+    assert.match(out, /week=98%/);
+  } finally { api.server.close(); }
+});
+
+await scenario('weekly: the second reading does not confirm 99% -> not used', async () => {
+  const api = await startMock({ pct: 40, weekPct: 100, weekPctAgain: 12, noFive: true });
+  try {
+    const { out, err } = await runOnce(max(api), []);
+    assert.equal(api.state.usePosts.length, 0, out);
+    assert.match(out + err, /not confirmed/);
+  } finally { api.server.close(); }
+});
+
+await scenario('weekly: not switched on (the Pro account) -> never used, not even at 100%', async () => {
+  const api = await startMock({ pct: 40, weekPct: 100, noFive: true });
+  try {
+    const { out } = await runOnce(max(api, { WEEKLY_THRESHOLD_PCT: '' }), []);
+    assert.equal(api.state.usePosts.length, 0, out);
+  } finally { api.server.close(); }
+});
+
+await scenario('weekly: dry-run says what it would do and uses nothing', async () => {
+  const api = await startMock({ pct: 40, weekPct: 99, noFive: true });
+  try {
+    const { out } = await runOnce(max(api), ['--dry-run']);
+    assert.equal(api.state.usePosts.length, 0, out);
+    assert.match(out, /dry-run: would consume recordId=16 .*rule=weekly-high-usage/);
+  } finally { api.server.close(); }
+});
+
+await scenario('telegram: the weekly reset is used -> one message that names the account', async () => {
+  const api = await startMock({ pct: 40, weekPct: 99, noFive: true });
+  const tg = await startTelegram();
+  try {
+    const { all } = await runMonitor({ ...tgEnv(tg), ...max(api) }, () => tg.sent.length >= 1, []);
+    assert.equal(tg.sent.length, 1, all);
+    assert.match(tg.sent[0].body.text, /^zai-quota-guard \(Max\): used the free weekly reset at 99% of the week\. The week is at 0% now\.$/);
+  } finally { api.server.close(); tg.server.close(); }
+});
+
+await scenario('telegram: Z.ai refuses the weekly reset -> one message that says weekly', async () => {
+  const api = await startMock({ pct: 40, weekPct: 99, noFive: true, refuseUse: true });
+  const tg = await startTelegram();
+  try {
+    const { all } = await runMonitor({ ...tgEnv(tg), ...max(api), POLL_INTERVAL_SEC: '5', COOLDOWN_SEC: '0' }, () => api.state.usePosts.length >= 2, []);
+    assert.equal(tg.sent.length, 1, all);
+    assert.match(tg.sent[0].body.text, /^zai-quota-guard \(Max\): could not use a free weekly reset/);
+  } finally { api.server.close(); tg.server.close(); }
 });
 
 // ---------------------------------------------------------------- summary
